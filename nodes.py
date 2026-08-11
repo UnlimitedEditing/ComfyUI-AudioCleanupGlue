@@ -1,22 +1,24 @@
 """
 ComfyUI-AudioCleanupGlue
 ------------------------
-Two lightweight glue nodes for a Graydient audio-remaster pipeline:
+Two lightweight glue nodes for a Graydient audio-remaster pipeline. Fixed
+video-in, video-out — Graydient's job routing doesn't like a workflow whose
+input/output type varies at runtime, so this no longer branches on whether
+the source has a video track. If you need to remaster a bare audio file
+(no video), use a plain audio workflow instead of this one.
 
-- AudioCleanupLoadMediaFromURL: accepts EITHER an audio URL or a video URL in a
-  single `url` field, downloads it, uses ffprobe to detect whether a video
-  stream is present, and extracts JUST the audio track via ffmpeg (no frame
-  decode — cheap). Outputs a native ComfyUI AUDIO, the original downloaded
-  media path (needed later for remux), and a has_video flag.
+- AudioCleanupLoadVideoAudioFromURL: downloads a video URL and extracts JUST
+  the audio track via ffmpeg (`-vn`, no frame decode — cheap even for long
+  clips). Outputs a native ComfyUI AUDIO plus the downloaded video's local
+  path (needed later for remux).
 
-- AudioCleanupRemuxOrSave: takes a cleaned AUDIO plus the loader's source_path
-  and has_video flag. If has_video, muxes the cleaned audio back onto the
-  ORIGINAL video via ffmpeg stream-copy (-c:v copy, no re-encode). If not,
-  just finalizes/saves the cleaned audio. Always returns a single STRING path.
+- AudioCleanupRemux: takes a cleaned AUDIO plus the loader's source_path and
+  muxes the cleaned audio back onto the ORIGINAL video via ffmpeg
+  stream-copy (-c:v copy, no re-encode). Always returns a single video path.
 
 Follows the same "download to temp file, no VALIDATE_INPUTS blocking" pattern
-as ComfyUI-TripoSG's LoadImageFromURL / LoadVideoFromURL / LoadAudioFromURLStereo
-(see D:\\ComfyUI-TripoSG\\nodes.py). ffmpeg must be on PATH — same assumption
+as ComfyUI-TripoSG's LoadImageFromURL / LoadVideoFromURL (see
+D:\\ComfyUI-TripoSG\\nodes.py). ffmpeg must be on PATH — same assumption
 those nodes already make.
 
 AUDIO type shape follows ComfyUI core / ComfyUI-TripoSG convention:
@@ -24,7 +26,6 @@ AUDIO type shape follows ComfyUI core / ComfyUI-TripoSG convention:
 """
 
 import os
-import shutil
 import subprocess
 import tempfile
 
@@ -44,24 +45,9 @@ def _run(cmd):
     return proc
 
 
-def _has_video_stream(path: str) -> bool:
-    """Use ffprobe to check for a video stream without decoding any frames."""
-    proc = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_type",
-            "-of", "csv=p=0",
-            path,
-        ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    return proc.returncode == 0 and b"video" in proc.stdout
-
-
-class AudioCleanupLoadMediaFromURL:
-    """Download a URL that may be audio OR video, and load just the audio track
-    as a native AUDIO output — never decodes video frames."""
+class AudioCleanupLoadVideoAudioFromURL:
+    """Download a video URL and load just its audio track as a native AUDIO
+    output — never decodes video frames."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -72,8 +58,8 @@ class AudioCleanupLoadMediaFromURL:
             }
         }
 
-    RETURN_TYPES = ("AUDIO", "STRING", "BOOLEAN")
-    RETURN_NAMES = ("audio", "source_path", "has_video")
+    RETURN_TYPES = ("AUDIO", "STRING")
+    RETURN_NAMES = ("audio", "source_path")
     FUNCTION = "load"
     CATEGORY = "AudioCleanup"
 
@@ -82,18 +68,12 @@ class AudioCleanupLoadMediaFromURL:
 
         url_clean = url.strip()
         if not url_clean:
-            # No URL supplied — return 1s of silence so the graph doesn't crash.
-            silent = np.zeros((1, 2, sample_rate), dtype=np.float32)
-            return (
-                {"waveform": torch.from_numpy(silent), "sample_rate": sample_rate},
-                "",
-                False,
-            )
+            raise RuntimeError("AudioCleanupLoadVideoAudioFromURL: no url supplied")
 
-        # Persistent (not auto-deleted) temp dir — RemuxOrSaveAudio needs
+        # Persistent (not auto-deleted) temp dir — AudioCleanupRemux needs
         # source_path to still exist later in the same job.
         work_dir = tempfile.mkdtemp(prefix="audiocleanup_")
-        ext = os.path.splitext(url_clean.split("?")[0])[-1] or ".bin"
+        ext = os.path.splitext(url_clean.split("?")[0])[-1] or ".mp4"
         src_path = os.path.join(work_dir, f"source{ext}")
 
         resp = requests.get(url_clean, timeout=120, stream=True)
@@ -101,8 +81,6 @@ class AudioCleanupLoadMediaFromURL:
         with open(src_path, "wb") as fh:
             for chunk in resp.iter_content(chunk_size=65536):
                 fh.write(chunk)
-
-        has_video = _has_video_stream(src_path)
 
         # Extract audio-only via ffmpeg — `-vn` drops video without decoding
         # any frames, so this is cheap even for large/long source videos.
@@ -134,14 +112,12 @@ class AudioCleanupLoadMediaFromURL:
         return (
             {"waveform": waveform, "sample_rate": sample_rate},
             src_path,
-            has_video,
         )
 
 
-class AudioCleanupRemuxOrSave:
-    """If has_video: mux cleaned AUDIO back onto the original video via ffmpeg
-    stream-copy (no frame re-encode). If not: just save the cleaned audio.
-    Always returns a single STRING output path either way."""
+class AudioCleanupRemux:
+    """Mux cleaned AUDIO back onto the original video via ffmpeg stream-copy
+    (no frame re-encode). Always returns a single video path."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -149,9 +125,7 @@ class AudioCleanupRemuxOrSave:
             "required": {
                 "audio": ("AUDIO",),
                 "source_path": ("STRING", {"default": ""}),
-                "has_video": ("BOOLEAN", {"default": False}),
                 "filename_prefix": ("STRING", {"default": "audio_cleanup/output"}),
-                "audio_format": (["wav", "mp3"], {"default": "wav"}),
             }
         }
 
@@ -161,7 +135,10 @@ class AudioCleanupRemuxOrSave:
     CATEGORY = "AudioCleanup"
     OUTPUT_NODE = True
 
-    def process(self, audio, source_path, has_video, filename_prefix, audio_format="wav"):
+    def process(self, audio, source_path, filename_prefix):
+        if not source_path or not os.path.isfile(source_path):
+            raise RuntimeError(f"AudioCleanupRemux: source video not found at '{source_path}'")
+
         save_dir = folder_paths.get_output_directory()
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
             filename_prefix, save_dir
@@ -177,31 +154,18 @@ class AudioCleanupRemuxOrSave:
         tmp_clean_wav = os.path.join(tempfile.mkdtemp(prefix="audiocleanup_out_"), "clean.wav")
         _write_wav(tmp_clean_wav, pcm, sample_rate, channels=wav.shape[0])
 
-        if has_video and source_path and os.path.isfile(source_path):
-            out_name = f"{filename}_{counter:05}_.mp4"
-            out_path = os.path.join(full_output_folder, out_name)
-            os.makedirs(full_output_folder, exist_ok=True)
-            # Pure stream-copy on video — no frame decode/re-encode, cheap.
-            _run([
-                "ffmpeg", "-y", "-v", "error",
-                "-i", source_path, "-i", tmp_clean_wav,
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-shortest",
-                out_path,
-            ])
-            rel = str(os.path.join(subfolder, out_name))
-            return (rel,)
-
-        # Audio-only path (no original video, or video track missing/lost).
-        ext = "wav" if audio_format == "wav" else "mp3"
-        out_name = f"{filename}_{counter:05}_.{ext}"
+        out_name = f"{filename}_{counter:05}_.mp4"
         out_path = os.path.join(full_output_folder, out_name)
         os.makedirs(full_output_folder, exist_ok=True)
-        if audio_format == "wav":
-            shutil.copyfile(tmp_clean_wav, out_path)
-        else:
-            _run(["ffmpeg", "-y", "-v", "error", "-i", tmp_clean_wav, "-b:a", "320k", out_path])
+        # Pure stream-copy on video — no frame decode/re-encode, cheap.
+        _run([
+            "ffmpeg", "-y", "-v", "error",
+            "-i", source_path, "-i", tmp_clean_wav,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+            "-shortest",
+            out_path,
+        ])
 
         rel = str(os.path.join(subfolder, out_name))
         return (rel,)
@@ -209,7 +173,6 @@ class AudioCleanupRemuxOrSave:
 
 def _write_wav(path, pcm_int16, sample_rate, channels):
     """Minimal dependency-free WAV writer for interleaved int16 PCM."""
-    import struct
     import wave
 
     with wave.open(path, "wb") as wf:
@@ -220,10 +183,10 @@ def _write_wav(path, pcm_int16, sample_rate, channels):
 
 
 NODE_CLASS_MAPPINGS = {
-    "AudioCleanupLoadMediaFromURL": AudioCleanupLoadMediaFromURL,
-    "AudioCleanupRemuxOrSave": AudioCleanupRemuxOrSave,
+    "AudioCleanupLoadVideoAudioFromURL": AudioCleanupLoadVideoAudioFromURL,
+    "AudioCleanupRemux": AudioCleanupRemux,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "AudioCleanupLoadMediaFromURL": "Load Media From URL (Audio Cleanup)",
-    "AudioCleanupRemuxOrSave": "Remux or Save Audio (Audio Cleanup)",
+    "AudioCleanupLoadVideoAudioFromURL": "Load Video Audio From URL (Audio Cleanup)",
+    "AudioCleanupRemux": "Remux Cleaned Audio Onto Video (Audio Cleanup)",
 }
