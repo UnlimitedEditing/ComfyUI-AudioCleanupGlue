@@ -7,10 +7,13 @@ input/output type varies at runtime, so this no longer branches on whether
 the source has a video track. If you need to remaster a bare audio file
 (no video), use a plain audio workflow instead of this one.
 
-- AudioCleanupLoadVideoAudioFromURL: downloads a video URL and extracts JUST
-  the audio track via ffmpeg (`-vn`, no frame decode — cheap even for long
-  clips). Outputs a native ComfyUI AUDIO plus the downloaded video's local
-  path (needed later for remux).
+- AudioCleanupLoadVideoAudioFromURL: accepts EITHER an http(s) URL or a bare
+  filename (Graydient maps both `init_video_url` and `init_video_filename`
+  onto this same widget — a filename means Graydient already staged the file
+  locally via its own upload/download step, not that we should fetch it).
+  Downloads or resolves it, then extracts JUST the audio track via ffmpeg
+  (`-vn`, no frame decode — cheap even for long clips). Outputs a native
+  ComfyUI AUDIO plus the local video path (needed later for remux).
 
 - AudioCleanupRemux: takes a cleaned AUDIO plus the loader's source_path and
   muxes the cleaned audio back onto the ORIGINAL video via ffmpeg
@@ -26,6 +29,7 @@ AUDIO type shape follows ComfyUI core / ComfyUI-TripoSG convention:
 """
 
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -66,21 +70,36 @@ class AudioCleanupLoadVideoAudioFromURL:
     def load(self, url, sample_rate=44100):
         import requests
 
-        url_clean = url.strip()
+        url_clean = (url or "").strip()
         if not url_clean:
-            raise RuntimeError("AudioCleanupLoadVideoAudioFromURL: no url supplied")
+            raise RuntimeError("AudioCleanupLoadVideoAudioFromURL: no url/filename supplied")
 
         # Persistent (not auto-deleted) temp dir — AudioCleanupRemux needs
         # source_path to still exist later in the same job.
         work_dir = tempfile.mkdtemp(prefix="audiocleanup_")
-        ext = os.path.splitext(url_clean.split("?")[0])[-1] or ".mp4"
-        src_path = os.path.join(work_dir, f"source{ext}")
 
-        resp = requests.get(url_clean, timeout=120, stream=True)
-        resp.raise_for_status()
-        with open(src_path, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=65536):
-                fh.write(chunk)
+        if url_clean.lower().startswith(("http://", "https://")):
+            ext = os.path.splitext(url_clean.split("?")[0])[-1] or ".mp4"
+            src_path = os.path.join(work_dir, f"source{ext}")
+            resp = requests.get(url_clean, timeout=120, stream=True)
+            resp.raise_for_status()
+            with open(src_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    fh.write(chunk)
+        else:
+            # Bare filename — Graydient already staged this file locally
+            # (init_video_filename path) rather than handing us a URL to
+            # fetch. Resolve it the same way ComfyUI resolves any uploaded
+            # asset ("name [input]" annotations included).
+            resolved = folder_paths.get_annotated_filepath(url_clean)
+            if not resolved or not os.path.isfile(resolved):
+                raise RuntimeError(
+                    f"AudioCleanupLoadVideoAudioFromURL: local file not found for '{url_clean}' "
+                    f"(resolved to '{resolved}')"
+                )
+            ext = os.path.splitext(resolved)[-1] or ".mp4"
+            src_path = os.path.join(work_dir, f"source{ext}")
+            shutil.copyfile(resolved, src_path)
 
         # Extract audio-only via ffmpeg — `-vn` drops video without decoding
         # any frames, so this is cheap even for large/long source videos.
